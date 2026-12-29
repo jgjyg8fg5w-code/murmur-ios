@@ -1,0 +1,17 @@
+name: build
+on: { push: { branches: [main] }, workflow_dispatch: {} }
+permissions: { contents: read }
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && xcodegen
+      - run: |
+          set -o pipefail
+          xcodebuild -project Murmur.xcodeproj -scheme Murmur -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' -derivedDataPath out CODE_SIGNING_ALLOWED=NO build | grep -E 'error|warning: |BUILD' 
+      - run: mkdir Payload && cp -R out/Build/Products/Release-iphoneos/Murmur.app Payload/ && zip -qry Murmur.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with: { name: Murmur, path: Murmur.ipa, retention-days: 7, if-no-files-found: error }

@@ -87,6 +87,6 @@ final class Sound {
     static var route: String {
         let r = AVAudioSession.sharedInstance().currentRoute
         let from = r.inputs.first?.portName ?? "no microphone", to = r.outputs.first?.portName ?? "no output"
-        return "Hears through \(from), speaks through \(to)"
+        return "\(from) to \(to)"
     }
 }

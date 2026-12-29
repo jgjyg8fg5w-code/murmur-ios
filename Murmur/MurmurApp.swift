@@ -1,154 +1,126 @@
 import SwiftUI
+import WebKit
 
 @main
 struct MurmurApp: App {
     @StateObject private var link = Link()
+    @State private var failed = false
+    @State private var tries = 0
+    @Environment(\.scenePhase) private var phase
+
     var body: some Scene {
         WindowGroup {
-            TabView {
-                LiveView().tabItem { Label("Live", systemImage: "waveform") }
-                MemoryView().tabItem { Label("Memory", systemImage: "book.closed") }
-                SettingsView().tabItem { Label("Settings", systemImage: "slider.horizontal.3") }
+            ZStack {
+                Color("Paper").ignoresSafeArea()
+                if failed || link.address("https", "/") == nil {
+                    Offline(link: link) { failed = false; tries += 1 }
+                } else {
+                    Page(link: link, awake: phase != .background, failed: $failed).id(tries).ignoresSafeArea()
+                }
             }
-            .environmentObject(link)
-            .tint(.amber)
         }
     }
 }
 
-extension Color { static let amber = Color(red: 0.95, green: 0.72, blue: 0.29) }
-
-struct Problem: View {
-    @EnvironmentObject var link: Link
+/// Shown when the PC, and so the page, can't be reached.
+struct Offline: View {
+    @ObservedObject var link: Link
+    let again: () -> Void
     var body: some View {
-        if !link.problem.isEmpty { Text(link.problem).font(.subheadline).foregroundStyle(.red) }
-    }
-}
-
-struct LiveView: View {
-    @EnvironmentObject var link: Link
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Murmur").font(.headline)
-                Spacer()
-                Circle().fill(link.talking ? Color.amber : .secondary.opacity(0.4)).frame(width: 9, height: 9)
-                Text(link.status).font(.subheadline).foregroundStyle(.secondary)
+        VStack(spacing: 14) {
+            Spacer()
+            Text("Can't reach your PC").font(.system(.largeTitle, design: .serif))
+            Text("Check that it is awake, Murmur is running on it, and Tailscale is on.")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center)
+            TextField("my-pc.example.ts.net", text: $link.host)
+                .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
+                .multilineTextAlignment(.center).font(.footnote).foregroundStyle(.secondary).padding(.top, 8)
+            Spacer()
+            Button(action: again) {
+                Text("Try again").fontWeight(.semibold).foregroundStyle(Color("Paper"))
+                    .frame(maxWidth: .infinity, minHeight: 56).background(Color.primary, in: Capsule())
             }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    Problem()
-                    Text(link.said).font(.title.weight(.semibold))
-                    Text(link.why).font(.subheadline).foregroundStyle(.secondary)
-                    Divider().padding(.vertical, 8)
-                    ForEach(link.notes) { n in
-                        Text(n.text).foregroundStyle(n.mine ? Color.amber : .secondary)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 20)
-            }
-            if link.on { Text(link.route).font(.footnote).foregroundStyle(.secondary).padding(.vertical, 8) }
-            Button {
-                if link.on { link.stop() } else { Task { await link.start() } }
-            } label: {
-                Text(link.on ? "Stop listening" : "Start listening").fontWeight(.semibold)
-                    .foregroundStyle(link.on ? Color.primary : .black)
-                    .frame(maxWidth: .infinity, minHeight: 40)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(link.on ? Color(white: 0.2) : .amber)
-            .padding(.bottom, 12)
+            if link.on { Button("Stop listening") { link.stop() }.foregroundStyle(.secondary).frame(minHeight: 44) }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 12)
+        .padding(.horizontal, 24).padding(.bottom, 14)
     }
 }
 
-struct MemoryView: View {
-    @EnvironmentObject var link: Link
-    @State private var text = ""
-    @State private var asking = false
-    var body: some View {
-        NavigationStack {
-            List {
-                Problem()
-                Section("Tell it something to remember") {
-                    TextField("My sister Ana is vegetarian", text: $text).onSubmit(save)
-                    Button("Save", action: save).disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-                Section("What it remembers") {
-                    if link.facts.isEmpty {
-                        Text("Nothing yet. It picks up names, plans and preferences by itself, a few seconds after a conversation goes quiet.")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(link.facts) { f in
-                        Text(f.text).swipeActions {
-                            Button("Forget", role: .destructive) { Task { await link.forget(f) } }
-                        }
-                    }
-                }
-                Section {
-                    Button("Delete conversation text", role: .destructive) { asking = true }.disabled(link.kept == 0)
-                } footer: {
-                    Text("\(link.kept) phrases kept as text for up to 30 days. Sound is never saved. Swipe a memory left to forget it.")
-                }
-            }
-            .navigationTitle("Memory")
-            .task { await link.loadMemory() }
-            .refreshable { await link.loadMemory() }
-            .confirmationDialog("Delete the text of all conversations? What it remembers stays.", isPresented: $asking, titleVisibility: .visible) {
-                Button("Delete conversation text", role: .destructive) { Task { await link.forgetConversations() } }
+/// The screens. They come from the PC, so changing them there changes the app.
+struct Page: UIViewRepresentable {
+    let link: Link
+    let awake: Bool
+    @Binding var failed: Bool
+
+    func makeCoordinator() -> Guide { Guide(link: link, failed: $failed) }
+
+    func makeUIView(context: Context) -> WKWebView {
+        let guide = context.coordinator
+        let setup = WKWebViewConfiguration()
+        setup.userContentController.add(guide, name: "murmur")
+        let web = WKWebView(frame: .zero, configuration: setup)
+        web.navigationDelegate = guide
+        web.uiDelegate = guide
+        web.isOpaque = false
+        web.backgroundColor = .clear
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        web.scrollView.bounces = false
+        guide.web = web
+        guide.load()
+        return web
+    }
+
+    func updateUIView(_ web: WKWebView, context: Context) { context.coordinator.awake = awake }
+
+    static func dismantleUIView(_ web: WKWebView, coordinator: Guide) {
+        web.configuration.userContentController.removeScriptMessageHandler(forName: "murmur")
+        coordinator.link.show = nil
+    }
+
+    @MainActor
+    final class Guide: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+        let link: Link
+        private var failed: Binding<Bool>
+        weak var web: WKWebView?
+        /// A page sleeps while the phone is locked, so it is told nothing then and catches up afterwards.
+        var awake = true { didSet { if awake, !oldValue { link.catchUp() } } }
+
+        init(link: Link, failed: Binding<Bool>) {
+            self.link = link
+            self.failed = failed
+            super.init()
+            link.show = { [weak self] json in
+                guard let self, self.awake else { return }
+                self.web?.evaluateJavaScript("window.murmur && murmur(\(json))", completionHandler: nil)
             }
         }
-    }
-    private func save() {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
-        text = ""
-        Task { await link.remember(t) }
-    }
-}
 
-struct SettingsView: View {
-    @EnvironmentObject var link: Link
-    private func title(_ v: String) -> String {
-        let kinds = ["af": "American, female", "am": "American, male", "bf": "British, female", "bm": "British, male"]
-        return "\(v.dropFirst(3).capitalized) (\(kinds[String(v.prefix(2))] ?? ""))"
-    }
-    var body: some View {
-        NavigationStack {
-            Form {
-                Problem()
-                Section("How much help") {
-                    Picker("Help", selection: $link.level) {
-                        Text("Only when needed").tag("low")
-                        Text("Often").tag("normal")
-                        Text("As much as possible").tag("max")
-                    }
-                    .pickerStyle(.inline).labelsHidden()
-                }
-                Section("Voice") {
-                    Picker("Voice", selection: $link.voice) {
-                        ForEach(link.voices.isEmpty ? [link.voice] : link.voices, id: \.self) { Text(title($0)).tag($0) }
-                    }
-                    Slider(value: $link.speed, in: 0.9...1.5, step: 0.05) { Text("Speaking speed") }
-                        minimumValueLabel: { Text("Slow").font(.footnote) } maximumValueLabel: { Text("Fast").font(.footnote) }
-                    Button("Test my ear") { link.test() }.disabled(!link.connected)
-                }
-                Section {
-                    Toggle("Use the iPhone's microphone", isOn: $link.phoneMic)
-                } footer: {
-                    Text("The iPhone hears the people around you. Turn this off to use the AirPods' microphone, for example when the phone is in a bag.")
-                }
-                Section("Your PC's Tailscale name") {
-                    TextField("my-pc.example.ts.net", text: $link.host)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL)
-                        .disabled(link.on)
-                }
+        func load() {
+            guard let url = link.address("https", "/") else { return }
+            web?.load(URLRequest(url: url, timeoutInterval: 12))
+        }
+
+        func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
+            guard m.frameInfo.isMainFrame, m.frameInfo.securityOrigin.host == link.address("https", "/")?.host(),
+                  let body = m.body as? [String: Any] else { return }
+            link.fromPage(body)
+        }
+
+        func webView(_ w: WKWebView, decidePolicyFor a: WKNavigationAction) async -> WKNavigationActionPolicy {
+            a.request.url?.host() == link.address("https", "/")?.host() ? .allow : .cancel
+        }
+        func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) { failed.wrappedValue = true }
+        func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { failed.wrappedValue = true }
+        func webViewWebContentProcessDidTerminate(_ w: WKWebView) { load() }
+
+        func webView(_ w: WKWebView, runJavaScriptConfirmPanelWithMessage text: String, initiatedByFrame f: WKFrameInfo) async -> Bool {
+            guard let top = w.window?.rootViewController else { return false }
+            return await withCheckedContinuation { done in
+                let box = UIAlertController(title: nil, message: text, preferredStyle: .alert)
+                box.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in done.resume(returning: false) })
+                box.addAction(UIAlertAction(title: "Delete", style: .destructive) { _ in done.resume(returning: true) })
+                top.present(box, animated: true)
             }
-            .navigationTitle("Settings")
-            .task { await link.loadVoices() }
         }
     }
 }

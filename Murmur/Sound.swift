@@ -15,11 +15,13 @@ final class Sound {
     }
 
     /// Call again at any time to start over, for example after a call or when AirPods connect.
-    func start(phoneMic: Bool) throws {
+    /// `solo` owns the sound, which the AirPods button needs, so music in other apps stops.
+    func start(phoneMic: Bool, solo: Bool) throws {
         stop()
         let session = AVAudioSession.sharedInstance()
         // A2DP is playback only. Leaving out the headset profile is what keeps the microphone on the iPhone.
-        var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP, .mixWithOthers]
+        var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
+        if !solo { options.insert(.mixWithOthers) }
         if !phoneMic { options.insert(.allowBluetooth) }
         try session.setCategory(.playAndRecord, mode: .default, options: options)
         try session.setActive(true)

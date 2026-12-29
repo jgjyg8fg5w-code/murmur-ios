@@ -9,6 +9,7 @@ final class Link: ObservableObject {
     private var ready = false, talking = false, connected = false
     private var problem = "", route = ""
     private var level = "max", voice = "af_heart", speed = 1.15, phoneMic = true
+    private var button = true, presses = ["help", "repeat", "pause"], paused = false
 
     @Published var host = UserDefaults.standard.string(forKey: "host") ?? Bundle.main.object(forInfoDictionaryKey: "MurmurHost") as? String ?? "" {
         didSet { UserDefaults.standard.set(host, forKey: "host") }
@@ -19,6 +20,7 @@ final class Link: ObservableObject {
     private var past: [String] = []         // the last messages, for a page that has just loaded
 
     private let sound = Sound()
+    private let buttons = Buttons()
     private var pipe = Pipe()
     private var running: Task<Void, Never>?
     private var watching: Task<Void, Never>?
@@ -62,10 +64,14 @@ final class Link: ObservableObject {
         if !on { return "Off" }
         if !connected { return "Connecting" }
         if !ready { return "Loading the AI" }
+        if paused { return "Paused" }
         return talking ? "Hearing speech" : "Listening"
     }
 
     init() {
+        buttons.onPress = { [weak self] count in
+            Task { @MainActor in self?.tell(["type": "press", "count": count]) }
+        }
         let center = NotificationCenter.default
         center.addObserver(forName: .stopListening, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.stop() }
@@ -101,7 +107,8 @@ final class Link: ObservableObject {
             let loud = Pipe.loudness(data)
             Task { @MainActor in self?.show?("{\"type\":\"level\",\"v\":\(String(format: "%.2f", loud))}") }
         }
-        do { try sound.start(phoneMic: phoneMic) } catch {
+        paused = false
+        do { try startSound() } catch {
             problem = error.localizedDescription
             report()
             return
@@ -124,14 +131,20 @@ final class Link: ObservableObject {
         running?.cancel(); watching?.cancel()
         socket?.cancel(with: .goingAway, reason: nil)
         pipe.use(nil)
+        buttons.stop()
         sound.close()
         problem = ""
         report()
     }
 
+    private func startSound() throws {
+        try sound.start(phoneMic: phoneMic, solo: button)
+        if button { buttons.start() } else { buttons.stop() }
+    }
+
     private func restartSound() {
         do {
-            try sound.start(phoneMic: phoneMic)
+            try startSound()
             if problem.hasPrefix("The microphone") { problem = "" }
         } catch { problem = "The microphone is busy. It starts again by itself when it is free." }
         pipe.touch()
@@ -195,6 +208,7 @@ final class Link: ObservableObject {
         switch m.type {
         case "ready": ready = true; problem = ""; report()
         case "talking": talking = m.on ?? false; report()
+        case "paused": paused = m.on ?? false; report()
         case "problem": problem = m.text ?? ""; report()
         case "heard", "whisper", "remembered":
             if m.type == "whisper", !problem.isEmpty { problem = ""; report() }
@@ -242,7 +256,7 @@ final class Link: ObservableObject {
     private func report() {
         objectWillChange.send()
         refreshActivity()
-        let state: [String: Any] = ["type": "state", "on": on, "status": status, "talking": talking, "problem": problem, "route": route]
+        let state: [String: Any] = ["type": "state", "on": on, "status": status, "talking": talking, "problem": problem, "route": route, "button": button]
         if let d = try? JSONSerialization.data(withJSONObject: state) { show?(String(decoding: d, as: UTF8.self)) }
     }
 
@@ -270,7 +284,9 @@ final class Link: ObservableObject {
         voice = m["voice"] as? String ?? voice
         speed = m["speed"] as? Double ?? speed
         let mic = m["phoneMic"] as? Bool ?? phoneMic
-        if mic != phoneMic { phoneMic = mic; if on { restartSound() } }
+        presses = m["presses"] as? [String] ?? presses
+        let press = m["button"] as? Bool ?? button
+        if mic != phoneMic || press != button { phoneMic = mic; button = press; if on { restartSound() } }
         sendSettings()
     }
 
@@ -279,5 +295,5 @@ final class Link: ObservableObject {
         socket.send(.string(String(decoding: data, as: UTF8.self))) { _ in }
     }
 
-    private func sendSettings() { tell(["type": "settings", "level": level, "voice": voice, "speed": speed]) }
+    private func sendSettings() { tell(["type": "settings", "level": level, "voice": voice, "speed": speed, "presses": presses, "paused": paused]) }
 }
